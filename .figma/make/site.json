@@ -1,0 +1,10 @@
+{
+  "description": "Coordinates hospitals, verified blood banks, and donors to manage blood requests, reported availability, and donation appointments in one platform.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
