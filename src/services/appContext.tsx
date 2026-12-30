@@ -5,6 +5,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
+import { supabase } from '../lib/supabase'
 import type {
   AppState,
   Appointment,
@@ -63,6 +64,7 @@ interface CreateRequestPayload {
 interface AppContextValue {
   state: AppState
   demoLogin: (role: UserRole, email?: string) => UserAccount
+  loginWithSupabase: (email: string, password: string) => Promise<UserAccount>
   registerAccount: (payload: RegisterPayload) => UserAccount
   logout: () => void
   resetDemoData: () => void
@@ -126,11 +128,58 @@ const uid = (prefix: string) =>
 export function AppProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AppState>(() => loadState())
 
+  // Restore the Supabase session when the app opens or refreshes.
+  useEffect(() => {
+    const { data: { subscription } } =
+      supabase.auth.onAuthStateChange((_event, session) => {
+        setTimeout(async () => {
+          if (!session?.user) {
+            setState((prev) => ({
+              ...prev,
+              currentUser: null,
+            }))
+            return
+          }
+
+          const { data: profile, error } = await supabase
+            .from('profiles')
+            .select('id, full_name, phone, role')
+            .eq('id', session.user.id)
+            .single()
+
+          if (error || !profile) {
+            console.error('Could not restore user profile:', error)
+            return
+          }
+
+          const user: UserAccount = {
+            id: profile.id,
+            name: profile.full_name,
+            email: session.user.email ?? '',
+            role: profile.role as UserRole,
+            phone: profile.phone ?? '',
+            verificationStatus:
+              profile.role === 'donor' ? 'verified' : 'pending',
+            active: true,
+            createdAt: session.user.created_at,
+          }
+
+          setState((prev) => ({
+            ...prev,
+            currentUser: user,
+          }))
+        }, 0)
+      })
+
+    return () => subscription.unsubscribe()
+  }, [])
+
+  // Keep the existing local state persistence.
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
     } catch {
-      // ignore storage quota errors in demo mode
+      // Ignore storage quota errors in demo mode.
     }
   }, [state])
 
@@ -206,10 +255,61 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return matched
   }
 
+  // Sign in using Supabase.
+  const loginWithSupabase = async (
+    email: string,
+    password: string
+  ): Promise<UserAccount> => {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email,
+      password,
+    })
+
+    if (error) throw error
+
+    if (!data.user) {
+      throw new Error('Login failed. User not found.')
+    }
+
+    const { data: profile, error: profileError } = await supabase
+      .from('profiles')
+      .select('id, full_name, phone, role')
+      .eq('id', data.user.id)
+      .single()
+
+    if (profileError || !profile) {
+      await supabase.auth.signOut()
+      throw new Error('Could not load your user profile.')
+    }
+
+    const user: UserAccount = {
+      id: profile.id,
+      name: profile.full_name,
+      email: data.user.email ?? email,
+      role: profile.role as UserRole,
+      phone: profile.phone ?? '',
+      verificationStatus:
+        profile.role === 'donor' ? 'verified' : 'pending',
+      active: true,
+      createdAt: data.user.created_at,
+    }
+
+    setState((prev) => ({
+      ...prev,
+      currentUser: user,
+    }))
+
+    return user
+  }
+
+  // Existing demo registration function.
   const registerAccount = (payload: RegisterPayload): UserAccount => {
     const isInstitutional =
       payload.role === 'hospital' || payload.role === 'blood_bank'
-    const orgId = isInstitutional ? uid(payload.role === 'hospital' ? 'hosp' : 'bb') : undefined
+    const orgId = isInstitutional
+      ? uid(payload.role === 'hospital' ? 'hosp' : 'bb')
+      : undefined
+
     const newUser: UserAccount = {
       id: uid('usr'),
       name: payload.name,
@@ -309,7 +409,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return newUser
   }
 
+  // Sign out from Supabase and clear the active user.
   const logout = () => {
+    void supabase.auth.signOut()
     setState((prev) => ({
       ...prev,
       currentUser: null,
@@ -328,6 +430,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       state.currentUser?.organizationName ||
       'Aster City Medical Centre'
     const refNumber = 1050 + state.requests.length + 1
+
     const newReq: BloodRequest = {
       id: uid('req'),
       referenceCode: `RP-2026-${refNumber}`,
@@ -376,6 +479,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'medium'
       ),
     }))
+
     return newReq
   }
 
@@ -395,6 +499,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           (i) => i.targetId === targetId && i.status === 'Pending'
         )
         if (alreadySent) return req
+
         return {
           ...req,
           matchLevel: level,
@@ -446,7 +551,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'warning',
         targetType === 'blood_bank'
           ? `/blood-bank/requests/${requestId}`
-          : `/hospital/network`
+          : '/hospital/network'
       ),
       auditLogs: appendAudit(
         prev,
@@ -560,8 +665,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     status: RequestStatus,
     note?: string
   ) => {
-    // Only allow Fulfilled via explicit hospital confirmation helper
     if (status === 'Fulfilled') return
+
     setState((prev) => ({
       ...prev,
       requests: prev.requests.map((req) =>
@@ -640,6 +745,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     item: Omit<InventoryItem, 'id' | 'lastUpdated'> & { id?: string }
   ) => {
     const nowIso = new Date().toISOString()
+
     setState((prev) => {
       const exists = item.id && prev.inventory.some((i) => i.id === item.id)
       const nextInventory = exists
@@ -647,11 +753,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
             i.id === item.id ? { ...i, ...item, lastUpdated: nowIso } : i
           )
         : [{ ...item, id: uid('inv'), lastUpdated: nowIso }, ...prev.inventory]
+
       return {
         ...prev,
         inventory: nextInventory,
         bloodBanks: prev.bloodBanks.map((bb) =>
-          bb.id === item.bloodBankId ? { ...bb, lastInventoryUpdate: nowIso } : bb
+          bb.id === item.bloodBankId
+            ? { ...bb, lastInventoryUpdate: nowIso }
+            : bb
         ),
         auditLogs: appendAudit(
           prev,
@@ -718,6 +827,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       status: 'Scheduled',
       createdAt: new Date().toISOString(),
     }
+
     setState((prev) => ({
       ...prev,
       appointments: [apt, ...prev.appointments],
@@ -737,6 +847,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         'low'
       ),
     }))
+
     return apt
   }
 
@@ -871,6 +982,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       value={{
         state,
         demoLogin,
+        loginWithSupabase,
         registerAccount,
         logout,
         resetDemoData,
